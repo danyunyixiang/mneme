@@ -4328,6 +4328,9 @@ window.__ModuleLoader__.load({
       const [selected, setSelected] = useState(null); // { kind: "node"|"edge", node?|edge? }
       const [attrs, setAttrs] = useState([]);
       const [related, setRelated] = useState([]);
+      const [confirmDeleteEntity, setConfirmDeleteEntity] = useState(false);
+      const [deletingEntity, setDeletingEntity] = useState(false);
+      const [deleteEntityError, setDeleteEntityError] = useState(false);
       // issue #24 块4：被动确认的复核面。默认收起——它是一个「想查的时候
       // 才查」的面，不该占实体页第一屏；展开时才去取，省一次请求。
       const [boostedOpen, setBoostedOpen] = useState(false);
@@ -4392,6 +4395,34 @@ window.__ModuleLoader__.load({
           setStatus("error");
         }
       }, []);
+
+      useEffect(() => {
+        setConfirmDeleteEntity(false);
+        setDeleteEntityError(false);
+      }, [entityName]);
+
+      const handleDeleteEntity = useCallback((ent) => {
+        if (!ent?.id || deletingEntity) return;
+        setDeletingEntity(true);
+        setDeleteEntityError(false);
+        apiFetch("/api/dsh-mneme/entities/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: ent.id })
+        })
+          .then((res) => { if (!res.ok) throw new Error("http"); })
+          .then(() => {
+            setConfirmDeleteEntity(false);
+            setSelected(null);
+            setEntityName("");
+            broadcastStoreChanged("entity-delete");
+          })
+          .catch(() => {
+            setDeleteEntityError(true);
+            setTimeout(() => setDeleteEntityError(false), 4000);
+          })
+          .finally(() => setDeletingEntity(false));
+      }, [deletingEntity]);
 
       useEffect(() => { load(entityName, depth); }, [load, entityName, depth, dataTick]);
 
@@ -4735,7 +4766,28 @@ window.__ModuleLoader__.load({
               h("span", null, entityTypeLabel(t, entity.type || "other")),
               h("span", null, t("memory.entities.mentions").replace("{n}", String(entity.mention_count ?? 1))),
               h("span", { title: formatDate(entity.last_seen) },
-                `${t("memory.entities.lastSeen")}: ${formatRelativeTime(entity.last_seen, t)}`)
+                `${t("memory.entities.lastSeen")}: ${formatRelativeTime(entity.last_seen, t)}`),
+              !confirmDeleteEntity
+                ? h("button", {
+                    className: "mneme-footbtn",
+                    style: { marginLeft: "auto", color: "#dc2626" },
+                    disabled: deletingEntity,
+                    onClick: () => setConfirmDeleteEntity(true)
+                  }, "删除实体")
+                : h("span", { style: { marginLeft: "auto", display: "inline-flex", gap: "6px", alignItems: "center" } },
+                    h("button", {
+                      className: "mneme-footbtn",
+                      style: { color: "#dc2626", fontWeight: 600 },
+                      disabled: deletingEntity,
+                      onClick: () => handleDeleteEntity(entity)
+                    }, deletingEntity ? "删除中…" : "确认删除？"),
+                    h("button", {
+                      className: "mneme-footbtn",
+                      disabled: deletingEntity,
+                      onClick: () => setConfirmDeleteEntity(false)
+                    }, "取消")
+                  ),
+              deleteEntityError && h("span", { style: { color: "#dc2626", marginLeft: "6px" } }, "删除失败")
             ),
             // ① 关系图谱（前置）：图形在属性/列表之前，是实体页的第一眼；
             // 深度/复位 chips 从层头移进图谱工具行（动作靠近作用对象），操作

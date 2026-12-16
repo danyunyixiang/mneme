@@ -2153,12 +2153,18 @@ test("store-changed broadcast: every mutation publishes, missed views subscribe"
   );
   // 发布点 ledger（lookahead 排除 helper 定义形参那一处）：conflict-resolve /
   // memory-delete / memory-archive|restore|edit（applyMemoryUpdate 一处按分支发
-  // 一种）/ workbench restore / import×3 / create / pack-undo / reclaim = 10 处发布。
+  // 一种）/ workbench restore / import×3 / create / pack-undo / reclaim /
+  // entity-delete（qq-chat local patch）= 11 处发布。
   const dispatches = clientSource.match(/broadcastStoreChanged\((?!reason\b)/g) || [];
   assert.equal(
-    dispatches.length, 10,
+    dispatches.length, 11,
     `every store-mutating action must publish exactly once (got ${dispatches.length}; ` +
     "if you added a mutation, add its broadcast and bump this ledger)"
+  );
+  assert.ok(
+    clientSource.includes('broadcastStoreChanged("entity-delete")')
+      && clientSource.includes('apiFetch("/api/dsh-mneme/entities/delete"'),
+    "entity delete button must call /entities/delete and publish entity-delete broadcast"
   );
   const subscribers = clientSource.match(/addEventListener\("mneme:store-changed"/g) || [];
   assert.equal(

@@ -2394,6 +2394,25 @@ export function createStore(path) {
       // 防攒垃圾**，不修「回落被卡住」——注入侧判据看的是「有几条能用的」
       // 而不是「表里有几行」，见 service.js 注入段与 pinnedStats.source 三档。
       db.prepare("DELETE FROM pinned_memories WHERE memory_id = ?").run(id);
+      // [qq-chat local patch] 删记忆时级联清理指向该 memory_id 的实体属性与关系，
+      // 并将因此失去全部引用的孤儿实体自动回收（仍被其他记忆或手动属性引用的实体保留不动）。
+      const touchedEntityIds = new Set();
+      for (const row of db.prepare("SELECT DISTINCT entity_id FROM entity_attrs WHERE memory_id = ?").all(id)) {
+        if (row?.entity_id) touchedEntityIds.add(row.entity_id);
+      }
+      for (const row of db.prepare("SELECT from_entity, to_entity FROM entity_relations WHERE memory_id = ?").all(id)) {
+        if (row?.from_entity) touchedEntityIds.add(row.from_entity);
+        if (row?.to_entity) touchedEntityIds.add(row.to_entity);
+      }
+      db.prepare("DELETE FROM entity_attrs WHERE memory_id = ?").run(id);
+      db.prepare("DELETE FROM entity_relations WHERE memory_id = ?").run(id);
+      for (const eid of touchedEntityIds) {
+        const hasAttr = db.prepare("SELECT 1 FROM entity_attrs WHERE entity_id = ? LIMIT 1").get(eid);
+        if (hasAttr) continue;
+        const hasRel = db.prepare("SELECT 1 FROM entity_relations WHERE from_entity = ? OR to_entity = ? LIMIT 1").get(eid, eid);
+        if (hasRel) continue;
+        db.prepare("DELETE FROM entities WHERE id = ?").run(eid);
+      }
       db.prepare("DELETE FROM memories WHERE id = ?").run(id);
       // Mirror sync must reflect the deletion; bump desired generation so a
       // crash between the delete and syncMirror leaves a recoverable debt.
@@ -4944,6 +4963,19 @@ export function createStore(path) {
   }
 
   /**
+   * [qq-chat local patch] 手动删除单个实体及其关联的属性与关系边（不动 memories 表）。
+   */
+  function deleteEntity(id) {
+    if (!id || !findEntityById(id)) return false;
+    runAtomically(() => {
+      db.prepare("DELETE FROM entity_attrs WHERE entity_id = ?").run(id);
+      db.prepare("DELETE FROM entity_relations WHERE from_entity = ? OR to_entity = ?").run(id, id);
+      db.prepare("DELETE FROM entities WHERE id = ?").run(id);
+    });
+    return true;
+  }
+
+  /**
    * #784：按归一名字取**全部**候选行，而不只是最近那一条。
    *
    * findEntityByName 回答的是「这个提及指哪个实体」，返回单行，够写入侧用；
@@ -6754,6 +6786,7 @@ export function createStore(path) {
     findEntityByName,
     findEntitiesByName,
     findEntityById,
+    deleteEntity,
     listEntities,
     countEntities,
     updateEntity,

@@ -1158,7 +1158,7 @@ test("retries with exponential backoff on 429 and still stores entries", async (
 });
 
 test("distills full transcript (tool calls, results, code output) with atomic-memory prompt", async () => {
-  const { events, calls } = setup();
+  const { events, calls } = setup({ codingRetrospect: true });
   const handler = events.find((e) => e.name === "session/event").fn;
   const session = {
     id: "s10",
@@ -1220,7 +1220,7 @@ test("#745：中继进来的人话进转录，面板快照与通知不进", asyn
 });
 
 test("collects real tool result and code dispatch payloads with failure status", async () => {
-  const { events, calls } = setup({ distillRateLimitIntervalMs: 0 });
+  const { events, calls } = setup({ distillRateLimitIntervalMs: 0, codingRetrospect: true });
   const handler = events.find((e) => e.name === "session/event").fn;
   const session = {
     id: "s-real-payloads",
@@ -1240,7 +1240,7 @@ test("collects real tool result and code dispatch payloads with failure status",
 });
 
 test("collects tool results delivered as role:tool messages, keeping the legacy block shape", async () => {
-  const { events, calls } = setup({ distillRateLimitIntervalMs: 0 });
+  const { events, calls } = setup({ distillRateLimitIntervalMs: 0, codingRetrospect: true });
   const handler = events.find((e) => e.name === "session/event").fn;
   const session = {
     id: "s-tool-role-shape",
@@ -1262,7 +1262,7 @@ test("collects tool results delivered as role:tool messages, keeping the legacy 
 });
 
 test("keeps prefix trimming for tool results delivered as role:tool messages", async () => {
-  const { events, calls } = setup({ distillRateLimitIntervalMs: 0 });
+  const { events, calls } = setup({ distillRateLimitIntervalMs: 0, codingRetrospect: true });
   const handler = events.find((e) => e.name === "session/event").fn;
   const session = {
     id: "s-tool-role-trim",
@@ -1305,7 +1305,7 @@ test("collects subagent delivery once across inbox and user-message views", asyn
 });
 
 test("keeps prefix trimming for tool arguments and tool results", async () => {
-  const { events, calls } = setup({ distillRateLimitIntervalMs: 0 });
+  const { events, calls } = setup({ distillRateLimitIntervalMs: 0, codingRetrospect: true });
   const handler = events.find((e) => e.name === "session/event").fn;
   const session = {
     id: "s-trim",
@@ -1682,7 +1682,7 @@ test("issue#399: re-distilling the same window never duplicates records", async 
 });
 
 test("issue#399: records keep only public transcript; reasoning and machine-injected content never land on disk", async () => {
-  const { events, store, calls } = setup(RECORDS_ON);
+  const { events, store, calls } = setup({ ...RECORDS_ON, codingRetrospect: true });
   const session = recordsSession("s399-priv", [
     userMessage("真实提问：这个报错怎么修", 1),
     // 机器注入的三类：AGENTS.md / skill 正文 / 文件变更通知。source.kind 不是

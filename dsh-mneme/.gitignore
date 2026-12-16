@@ -3,6 +3,7 @@ node_modules/
 
 # build / logs
 *.log
+*.tgz
 .DS_Store
 
 # secrets & credentials — NEVER commit these

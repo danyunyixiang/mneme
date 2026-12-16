@@ -571,7 +571,7 @@ function describeAuditPatch(stats) {
   return out;
 }
 
-async function collectMessages(session, maxChars = 8000, language = "zh", afterSeq, throughSeq, describePart, mutesDescribe = false) {
+export async function collectMessages(session, maxChars = 8000, language = "zh", afterSeq, throughSeq, describePart, mutesDescribe = false, includeTools = false) {
   const events = snapshotSessionEvents(session, afterSeq, throughSeq);
   // #755 复审（CodeRabbit 第 7 条）：图像描述是逐 part 真的调一次模型。被导入门挡下
   // 的会话在门卫之前就要走完整个 collectMessages，于是「挡掉蒸馏」反而先付了一轮
@@ -651,10 +651,27 @@ async function collectMessages(session, maxChars = 8000, language = "zh", afterS
         lines.push(STR.transcriptAssistant[language](described));
       }
     }
-    // 渲染专属内容：工具调用/结果与 code 输出进 LLM 转录（codingRetrospect 靠
-    // 它们沉淀踩坑根因），但不进 distill_records——#399 已知边界 3 明说不覆盖。
+    // 渲染专属内容：codingRetrospect=true 时收集工具调用/结果与 code 输出；
+    // codingRetrospect=false（纯聊天模式）跳过 tool/result 与 tool/code-dispatch，
+    // 仅从 qq_send / qq_reply 的 tool/call 提取助手真正说出口的正文，防止 ComfyUI/TTS/协议手册污染长期记忆。
     switch (event.type) {
       case "tool/call": {
+        if (!includeTools) {
+          const toolName = String(data?.name ?? "");
+          if (toolName === "qq_send" || toolName === "qq_reply") {
+            let parsedArgs = data?.arguments ?? data?.input ?? data?.args ?? null;
+            if (typeof parsedArgs === "string") {
+              try {
+                parsedArgs = JSON.parse(parsedArgs);
+              } catch {
+                parsedArgs = null;
+              }
+            }
+            const spoken = typeof parsedArgs?.text === "string" ? parsedArgs.text.trim() : "";
+            if (spoken) lines.push(STR.transcriptAssistant[language](spoken));
+          }
+          break;
+        }
         const args = typeof data.arguments === "string"
           ? data.arguments
           : data.arguments ? JSON.stringify(data.arguments) : "";
@@ -662,6 +679,7 @@ async function collectMessages(session, maxChars = 8000, language = "zh", afterS
         break;
       }
       case "tool/result": {
+        if (!includeTools) break;
         // 工具结果有两种形状：旧形状把载荷与 isError 装在 content 内的
         // `type:"tool-result"` 块上；DSH 0.2.x 起内核改为直接投递 `role:"tool"`
         // 消息本身，content 里只有 `type:"text"` 块、isError 挂在消息上。只认
@@ -676,6 +694,7 @@ async function collectMessages(session, maxChars = 8000, language = "zh", afterS
         break;
       }
       case "tool/code-dispatch": {
+        if (!includeTools) break;
         const out = textOf(data.content);
         const status = data.isError === true ? STR.statusFail[language] : STR.statusOk[language];
         lines.push(STR.transcriptCode[language](status, trim(out, 500)));
@@ -1118,7 +1137,8 @@ export function createSummarizer(ctx, service, config, deps = {}, sessionGate = 
         triggerSeq,
         describePart,
         // 与下面那道导入门同一个条件：门会挡下的会话，这里就不该先花一轮描述。
-        config.distillSkipImportedSessions !== false && opts.bypassImported !== true
+        config.distillSkipImportedSessions !== false && opts.bypassImported !== true,
+        config.codingRetrospect === true
       );
       const hasNewEvents = collected.hasEvents
         || (triggerSeq !== undefined && (previousSeq === undefined || triggerSeq > previousSeq));

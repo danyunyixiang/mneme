@@ -2761,6 +2761,38 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     }
   });
 
+  // --- [qq-chat local patch] delete one entity by id (token-gated, mirrors /delete) ---
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/entities/delete",
+    policy: "token",
+    handler(req, res) {
+      try {
+        if (req.method !== "POST") {
+          sendJson(res, 404, { error: "not-found" });
+          return;
+        }
+        return readBody(req, res).then((text) => {
+          if (text === null) return;
+          const body = parseBody(text);
+          const id = typeof body.id === "string" ? body.id.trim() : "";
+          if (!id) {
+            sendJson(res, 400, { error: "missing-id" });
+            return;
+          }
+          if (!service.findEntityById?.(id)) {
+            sendJson(res, 404, { error: "not-found" });
+            return;
+          }
+          service.deleteEntity(id);
+          sendJson(res, 200, { ok: true });
+        });
+      } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
   // --- 一条记忆的关联实体（记忆详情侧栏）-------------------------------------
   // 只读：entity_attrs.memory_id 反查实体（store 一条 JOIN 完成，按提及去重）。
   // 与目录 /entities 不同，这里以记忆为锚点，回答"这条记忆提到了谁"。记忆不

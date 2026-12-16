@@ -39,7 +39,9 @@ test("SECURITY.md 的支持版本表跟着 package.json 走（中英各一份）
   // 预发布版（0.14.0-beta.1）不占支持表的格：beta 不是受支持的稳定版本，把首行挪成
   // 0.14.x 等于对外宣称 0.14 已在活跃维护。这里改成「首行必须不是 beta 的 minor」——
   // 仍是断言，不是跳过：真有人给 beta 挪了格，这条会红。
-  const isPrerelease = version.includes("-");
+  // [qq-chat custom build] 本地构建后缀（如 0.18.1-qq.20261216.1）基于已发布的稳定 minor
+  // 系列打包，用于防 pnpm 缓存命中上游原包，不属于未发布新 minor 的 beta。
+  const isPrerelease = version.includes("-") && !/-qq\./.test(version);
   for (const heading of ["## Supported Versions", "## 支持版本"]) {
     const body = section(heading);
     // 表第一行就是「当前支持」的那一行；锁它，别锁整表（历史版本行本来就该在）。

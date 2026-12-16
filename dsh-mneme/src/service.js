@@ -3534,6 +3534,7 @@ export function createService({ store, mirror, config, onWrite, logger, document
     // 「这个对象裂成了几行」——只拿一行就查不全散在兄弟行上的历史边。
     findEntitiesByName: (n) => store.findEntitiesByName(n),
     findEntityById: (id) => store.findEntityById(id),
+    deleteEntity: (id) => store.deleteEntity(id),
     getAttrsByMemory: (id) => store.getAttrsByMemory(id),
     // 记忆详情侧栏：一条记忆关联到的实体（entity_attrs.memory_id 反查，纯读）。
     entitiesForMemory: (id) => store.entitiesForMemory(id),
