@@ -199,6 +199,10 @@ export const Config = z.object({
   // 候选挤出预算（另一种「批量塞历史」）。0（默认）= 关闭，注入块构成与既有
   // 行为逐字节一致；超出预算的条数在块内如实标注未展示条数，绝不静默。
   pinnedInjectBudget: z.natural().min(0).max(5).default(0),
+  // qq-chat: 把置顶记忆（pinned）独立放进系统提示词段（order 155, name='memory-pinned'），
+  // 渲染时省略相对时间 age 以免跨零点破坏前缀缓存，并从每轮 <system-reminder> 的 memory
+  // 块中剔除重复的置顶条目。默认关（false）= 100% 保持上游既有行为逐字节不变。
+  pinnedInSystemSection: z.boolean().default(false),
   // 编码记忆蒸馏（codingRetrospect，opt-in，默认关）。开启时，turn/end 蒸馏
   // 额外提取三类编码专属记忆：rejected_solution（被否决方案）/ pitfall（踩坑）/
   // constraint（工程约束）。蒸馏上下文为整轮完整对话（用户输入 → 助手思考/回答

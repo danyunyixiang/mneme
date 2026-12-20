@@ -8,6 +8,14 @@ import { injectChildEnabled } from "./config.js";
 import { safeSlice } from "./safe-slice.js";
 import { isHumanInputSource } from "./human-source.js";
 import { formatMemoryAge } from "./date-hint.js";
+import { resolveConflictMode } from "./conflict-mode.js";
+import { EPISTEMIC_PRIORITY } from "./dream/decisions.js";
+
+const PINNED_SECTION_HEADER = {
+  zh: "[长期置顶记忆] 来自 dsh-mneme 的常驻偏好与约束：",
+  en: "[Pinned memory] Standing preferences and constraints from dsh-mneme:"
+};
+const PINNED_AFFECTIVE_NOTE_MAX = 160;
 
 // Issue #179：注入预览的数据底座。systemPrompt 渲染是同步回调，面板只能事后
 // 拉取，所以在这里旁路缓存「最近一帧组装」——快照就是本次渲染用过的同一份
@@ -597,6 +605,153 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
     })
     : null;
 
+  // qq-chat: 置顶记忆独立进入系统提示词段（order 155, name='memory-pinned'）。
+  // - 严格复用 strictScope + scopeState + pinnedInjectBudget 口径，不依赖当前用户
+  //   query、不触发 recordInjection 轮换历史、不消费 maxItems 动态名额；
+  // - 抽出 selectPinnedRows 供 memory-pinned 与 memoryContext 共用，按精确 ID 剔除
+  //   已进系统提示词的置顶项（避免 type-fallback 排序差异或 T3 superseded_by 导致
+  //   按索引 slice 引发重复注入或静默丢条目）；
+  // - 渲染时省略相对时间 age，避免跨零点天数变化破坏前缀缓存；
+  // - 每次 prompt 组装实时读取 DB 最新状态，新增/修改/置顶/取消置顶下一轮即生效。
+  function selectPinnedRows(promptCtx) {
+    if (sessionGate?.isOff(sessionOf(promptCtx))) return { pinned: [], suppressed: 0 };
+    const pinnedBudget = Math.max(0, Math.min(5, Math.floor(config?.pinnedInjectBudget ?? 0)));
+    if (pinnedBudget <= 0) return { pinned: [], suppressed: 0 };
+    const scope = resolveSessionScope(promptCtx);
+    let pinRecords = [];
+    try {
+      pinRecords = typeof service.countPinned === "function" && typeof service.listPinned === "function" && service.countPinned() > 0
+        ? service.listPinned()
+        : [];
+    } catch { pinRecords = []; }
+    let pinRows = [];
+    if (pinRecords.length > 0 && typeof service.getById === "function") {
+      try {
+        pinRows = pinRecords
+          .map((p) => service.getById(p.memory_id))
+          .filter((m) => m && !m.forgotten && !m.archived);
+      } catch { pinRows = []; }
+    }
+    let eligible;
+    if (pinRows.length > 0) {
+      eligible = pinRows.filter((m) => !m.superseded_by);
+    } else if (typeof service.list === "function") {
+      try {
+        // 无可用显式 pin 时回落旧类型口径（与 injectCandidates 空查询口径一致：
+        // constraint 受非编码门控限制，preference 常驻可用）。
+        eligible = (service.list({ type: "preference", limit: 200, includeForgotten: false }) ?? [])
+          .filter((m) => m && !m.archived && !m.forgotten && !m.superseded_by);
+      } catch { eligible = []; }
+    } else {
+      eligible = [];
+    }
+    if (config.strictScope === true && scope && typeof service.isVisibleInScope === "function") {
+      eligible = eligible.filter((m) => service.isVisibleInScope(m, scope));
+    }
+    if (typeof service.filterPaused === "function") {
+      eligible = service.filterPaused(eligible);
+    }
+    if (eligible.length === 0) return { pinned: [], suppressed: 0 };
+    const pinned = eligible.slice(0, pinnedBudget).map((m) => ({ ...m }));
+    const suppressed = Math.max(0, eligible.length - pinned.length);
+    return { pinned, suppressed };
+  }
+
+  function renderPinnedSection(promptCtx) {
+    const { pinned, suppressed } = selectPinnedRows(promptCtx);
+    if (pinned.length === 0) return "";
+
+    if (resolveConflictMode(config).ledgerMode === "enforce" && pinned.length > 1 && typeof service.listConflictLedger === "function") {
+      try {
+        const byId = new Map(pinned.map((m) => [m.id, m]));
+        for (const p of service.listConflictLedger({ tier: "conflict", status: "open", limit: 2000 }) ?? []) {
+          const ma = byId.get(p.memory_a);
+          const mb = byId.get(p.memory_b);
+          if (!ma || !mb) continue;
+          const rank = (m) => EPISTEMIC_PRIORITY[m.epistemic_status] ?? 0;
+          let preferred = ma;
+          let other = mb;
+          const ra = rank(ma);
+          const rb = rank(mb);
+          if (ra !== rb) {
+            if (rb > ra) { preferred = mb; other = ma; }
+          } else if ((mb.created_at ?? "") > (ma.created_at ?? "")) {
+            preferred = mb;
+            other = ma;
+          }
+          const detected = String(p.first_seen_at ?? p.detected ?? "").slice(0, 10);
+          preferred.conflictNote = STR.conflictPairPreferred[language](String(other.title ?? "").slice(0, 24), detected);
+          other.conflictNote = STR.conflictPairSecondary[language](String(preferred.title ?? "").slice(0, 24), detected);
+          const pi = pinned.indexOf(preferred);
+          const oi = pinned.indexOf(other);
+          if (pi > oi) {
+            pinned.splice(pi, 1);
+            pinned.splice(oi, 0, preferred);
+          }
+        }
+      } catch { /* conflict notes are best-effort */ }
+    }
+
+    if (injectChildEnabled(config, "affectiveInjectEnabled") && typeof service.relationsByType === "function") {
+      try {
+        const pinnedIdSet = new Set(pinned.map((m) => m.id));
+        const byMemory = new Map();
+        for (const edge of service.relationsByType("affective_context", 5000) ?? []) {
+          const mid = edge?.memory_id;
+          if (!mid || !pinnedIdSet.has(mid) || byMemory.has(mid)) continue;
+          byMemory.set(mid, edge);
+        }
+        if (byMemory.size) {
+          for (const m of pinned) {
+            if (m.affectiveNote) continue;
+            const edge = byMemory.get(m.id);
+            if (!edge?.metadata || typeof edge.metadata !== "object") continue;
+            if (edge.metadata.archivedAt) continue;
+            if (edge.metadata.attribution === "trait" || edge.metadata.promotedToTrait === true) continue;
+            const emotion = String(edge.metadata.emotion ?? "").trim();
+            if (!emotion) continue;
+            const person = String(edge.from_name ?? "").trim();
+            const target = String(edge.to_name ?? "").trim();
+            if (!person || !target) continue;
+            const occasions = Number.isFinite(edge.metadata.sessionCount)
+              ? Math.max(1, Math.trunc(edge.metadata.sessionCount))
+              : 1;
+            const why = typeof edge.metadata.why === "string" ? edge.metadata.why.trim().slice(0, 60) : "";
+            const note = STR.affectiveNote[language](person, emotion, target, occasions, why);
+            if (note.length > PINNED_AFFECTIVE_NOTE_MAX) continue;
+            m.affectiveNote = note;
+          }
+        }
+      } catch { /* affective notes are best-effort */ }
+    }
+
+    const lines = [PINNED_SECTION_HEADER[language]];
+    for (const m of pinned) {
+      const verified = config.trustEpistemicWeighting === true && m.epistemic_status === "observation"
+        ? STR.verified[language]
+        : "";
+      const title = STR.entryTitle[language](m.title, m.importance);
+      const content = injectMemory(m, PINNED_CONTENT_MAX)
+        + (m.affectiveNote ? "\n" + m.affectiveNote : "")
+        + (m.conflictNote ? "\n" + m.conflictNote : "");
+      lines.push(STR.entryLine[language](m.type, verified, title, content, ""));
+    }
+    if (suppressed > 0) lines.push(STR.pinnedOverflow[language](suppressed));
+    return escapePromptVars(lines.join("\n"));
+  }
+
+  let pinnedSectionActive = false;
+  const pinnedSection = config.autoInject !== false && config.pinnedInSystemSection === true && typeof ctx.systemPrompt?.section === "function"
+    ? (() => {
+      pinnedSectionActive = true;
+      return ctx.systemPrompt.section({
+        name: "memory-pinned",
+        order: 155,
+        text: (promptCtx) => renderPinnedSection(promptCtx)
+      });
+    })()
+    : null;
+
   // #683：渲染体留一份引用——assemble 瀑布要在等到向量之后用**同一份**实现重算，
   // 两处各写一遍迟早漂移。
   const memoryContext = {
@@ -643,9 +798,28 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         const candidates = service.injectCandidates({ query, queryVector, maxItems, threshold, scope, rotate, rotateWindow: rotationTurns, pinnedStats, gate, gateStats });
         const pinnedShown = Math.max(0, pinnedStats.shown ?? 0);
         const gateFrame = gateStats.frame ?? null;
+        let dynamicCandidates;
+        if (pinnedSectionActive) {
+          // 按精确 ID 剔除已由 memory-pinned 渲染的条目，避免 type-fallback 排序差异
+          // 或 T3 superseded_by 导致的索引错切（既不重复注入也不静默丢失命中条目）。
+          const sectionPinnedIds = new Set(selectPinnedRows(ctx).pinned.map((m) => m.id));
+          dynamicCandidates = [];
+          let nonGraphCount = 0;
+          for (const m of candidates) {
+            if (sectionPinnedIds.has(m.id)) continue;
+            if (m.graphHint === true) {
+              dynamicCandidates.push(m);
+            } else if (nonGraphCount < maxItems) {
+              dynamicCandidates.push(m);
+              nonGraphCount++;
+            }
+          }
+        } else {
+          dynamicCandidates = pinnedShown > 0 ? candidates.slice(pinnedShown) : candidates;
+        }
         // #249：pin 条目不进轮换历史——它们每轮固定前置，记进去只会占满轮换
         // 窗口、挤掉情景候选的新鲜度（验收：pin 不参与跨轮轮换）。
-        recordInjection(sessionId, query, pinnedShown > 0 ? candidates.slice(pinnedShown) : candidates);
+        recordInjection(sessionId, query, dynamicCandidates);
         // Hot memory (v0.5.0 1.3) leads the single memory block: the agent
         // sees the short-term rounds first, then the cross-session recall —
         // the documented injection order 1→2. Folding it here (instead of a
@@ -653,7 +827,12 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         const hotText = renderHotContext(ctx);
         // #801：整块只采一次时钟，注入行与时间前缀共用这一个 nowMs。
         const nowMs = clock();
-        const body = render(candidates, pinnedStats, nowMs);
+        // qq-chat: 当置顶记忆已独立渲染到 systemPrompt.section('memory-pinned') 时，
+        // <system-reminder> 中的 memory 块只渲染动态召回的非置顶条目，且不再重复输出
+        // pinnedOverflow；关闭时 100% 保持上游原行为。
+        const renderCandidates = pinnedSectionActive ? dynamicCandidates : candidates;
+        const renderPinnedStats = pinnedSectionActive ? null : pinnedStats;
+        const body = render(renderCandidates, renderPinnedStats, nowMs);
         // #333（issue #34 恢复）：时间前缀只在会话首轮出现（per-session 闩锁），
         // 排在整个记忆块的最前——模型先知道「今天几号」，再看热上下文与长期记忆。
         const timePrefix = renderTimePrefix(ctx, nowMs);
@@ -691,7 +870,7 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
           hotChars: hotText.length,
           // M3：地志块实际占的字符数（0 = 本帧没注入），面板据此区分「关」与「没匹配到仓库」。
           choroChars: choroText.length,
-          entries: candidates.map((m) => ({
+          entries: renderCandidates.map((m) => ({
             id: m.id,
             type: m.type,
             title: m.title,
@@ -768,6 +947,7 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
 
   const disposers = [
     ...(guideSection ? [guideSection] : []),
+    ...(pinnedSection ? [pinnedSection] : []),
     ctx.systemPrompt.context(memoryContext),
     ...(offAssembleWait ? [offAssembleWait] : []),
     ctx.systemPrompt.context({

@@ -27,8 +27,8 @@ import { findPotentialConflicts, cosineSimilarity } from "./clustering.js";
 import { triagePair, recordLedgerTriage } from "./triage.js";
 import { resolveConflictMode, warnConflictModeDegraded } from "../conflict-mode.js";
 import { supersedeInfoFirstPair } from "./decisions.js";
-import { scopeKeyOf } from "../scope.js";
-import { buildReceipt, describeStreamFailure, resolveDreamEffort, withEffortFallback, withMaxTokensFallback, maintainIndexAfterDream, fenceListBody, parseFailureMeta, memoryAgeHours, formatAge } from "../dream.js";
+import { scopeKeyOf, workspaceLabelKey } from "../scope.js";
+import { buildReceipt, describeStreamFailure, resolveDreamEffort, withEffortFallback, withMaxTokensFallback, maintainIndexAfterDream, fenceListBody, parseFailureMeta, memoryAgeHours, formatAge, hasHardWallIsolation, partitionHardWallBuckets } from "../dream.js";
 import { computeHeat } from "../heat.js";
 // 四个相位读的都是行池，而动行的写手不经汇流口：phaseDemotion 直接 setArchived /
 // demoteToSummary，phasePatterns 还会 mint 出新行，所以这条契约要在每处各挡一遍
@@ -1139,6 +1139,128 @@ function phaseDemotion(service, config, logger, runId, signal = null) {
   };
 }
 
+function wrapScopedService(service, bucket) {
+  if (!bucket?.explicit || typeof service?.saveWithDedupe !== "function") return service;
+  return Object.assign(Object.create(service), {
+    saveWithDedupe: (mem) => service.saveWithDedupe({
+      ...mem,
+      workspace_scope: bucket.workspaceScope,
+      workspace_scope_source: "explicit"
+    })
+  });
+}
+
+function edgeBelongsToBucket(edge, bucket, service, hardWallNorms) {
+  if (!bucket) return true;
+  const meta = edge?.metadata && typeof edge.metadata === "object" ? edge.metadata : null;
+  const metaWsNorm = meta?.workspaceScope ? workspaceLabelKey(meta.workspaceScope) : null;
+  if (metaWsNorm) {
+    return bucket.explicit
+      ? metaWsNorm === workspaceLabelKey(bucket.workspaceScope)
+      : !hardWallNorms.has(metaWsNorm);
+  }
+  const refId = edge?.memory_id ?? (Array.isArray(meta?.evidence) ? meta.evidence[0] : null);
+  const refMem = refId && typeof service?.getById === "function" ? service.getById(refId) : null;
+  if (refMem) {
+    const refNorm = workspaceLabelKey(refMem.workspace_scope);
+    if (bucket.explicit) {
+      return refNorm === workspaceLabelKey(bucket.workspaceScope);
+    }
+    return !refNorm || (!hardWallNorms.has(refNorm) && refMem.workspace_scope_source !== "explicit");
+  }
+  return !bucket.explicit;
+}
+
+function filterEntitiesForBucket(entities, bucketMemories, service) {
+  const linkedIds = new Set();
+  if (typeof service?.entitiesForMemory === "function") {
+    for (const m of bucketMemories) {
+      try {
+        for (const e of service.entitiesForMemory(m.id) ?? []) {
+          if (e?.id) linkedIds.add(e.id);
+        }
+      } catch { /* best-effort */ }
+    }
+  }
+  const corpusText = bucketMemories.map((m) => `${m.title ?? ""} ${m.content ?? ""}`).join("\n");
+  return entities.filter((e) => linkedIds.has(e.id) || (e?.name && corpusText.includes(e.name)));
+}
+
+async function runPatternBucket({ ctx, service, config, logger, runId, signal, route, language, sleepEffort, maxPatterns, memories, bucket }) {
+  if (memories.length === 0) return { status: "skipped", reason: "no memories to scan" };
+  if (signal?.aborted) return { status: "aborted", reason: "user activity" };
+  const listText = memories
+    .map((m) => `id=${m.id} | type=${m.type} | importance=${m.importance} | updated=${m.updated_at} | title=${m.title} | content=${m.content}`)
+    .join("\n");
+  let patternStreamFailure = "";
+  const runPattern = (withEffort, tokens) => {
+    patternStreamFailure = "";
+    return auditedSleepLlm(ctx, service, config, logger, {
+      triggerSource: "sleep",
+      operationType: "sleep_pattern",
+      modelId: `${route.provider}:${route.model}`,
+      // 本轮扫描的记忆 id：与 dream 的 relatedMemoryIds 同义，供面板解析沉淀条数。
+      relatedMemoryIds: memories.map((m) => m.id),
+      streamError: () => patternStreamFailure,
+      // 纯判据，同 conflict 阶段：不把解析结果存进闭包供控制流使用。
+      auditError: (text) => (parseJsonArray(text) ? null : "no json array in llm output"),
+      // 纯判据，与 auditError 同一条约定：重解析一次、不读闭包（审计关掉时那些闭包
+      // 根本不会被赋值，读它会让「审计说了什么」依赖调用方走到了哪一行）。
+      metadataFrom: (text) => (parseJsonArray(text) ? null : parseFailureMeta(text))
+    }, (reportUsage) => streamText(ctx, {
+      provider: route.provider,
+      model: route.model,
+      purpose: "sleep-pattern",
+      maxTokens: tokens,
+      ...(withEffort && sleepEffort ? { reasoningEffort: sleepEffort } : {}),
+      messages: [
+        { role: "system", content: [{ type: "text", text: STR.prompts.pattern[language].replace("N", String(maxPatterns)) }], source: { kind: "plugin:dsh-mneme", plugin: "dsh-mneme" } },
+        { role: "user", content: [{ type: "text", text: fenceListBody(language, listText) }], source: { kind: "plugin:dsh-mneme", plugin: "dsh-mneme" } }
+      ]
+    }, reportUsage, (reason) => { patternStreamFailure = describeStreamFailure(reason); }));
+  };
+  const text = await withMaxTokensFallback(ctx, config.sleepMaxTokens ?? 2048, (tokens) => withEffortFallback(ctx, sleepEffort, () => runPattern(true, tokens), () => runPattern(false, tokens), () => patternStreamFailure), () => patternStreamFailure);
+  if (text === undefined) {
+    if (patternStreamFailure) ctx.logger?.warn?.(`dsh-mneme sleep: pattern stream aborted or errored (${patternStreamFailure})`);
+    return { status: "failed", error: "llm failed", failure: patternStreamFailure || undefined };
+  }
+  const decisions = parseJsonArray(text);
+  if (!decisions || decisions.length === 0) return { status: "skipped", reason: "no patterns found" };
+  // Evidence ids are provenance refs; an LLM-fabricated id would mint a dead
+  // ev:tag pointing nowhere. Intersect evidence with the scanned set so only
+  // real memory references survive.
+  const scannedIds = new Set(memories.map((m) => m.id));
+  for (const d of decisions) {
+    if (d?.action === "create" && Array.isArray(d.evidence)) {
+      d.evidence = d.evidence.filter((id) => typeof id === "string" && scannedIds.has(id));
+    }
+  }
+  const snapshot = new Map();
+  const { ok, errors } = validateDecisions(decisions, snapshot, {
+    maxCreatePerRun: maxPatterns
+  });
+  if (!ok) return { status: "failed", error: `invalid decisions: ${errors.join("; ")}` };
+  // 本相位的 create 落 source=sleep。来源从管道给而非从决策对象取——见
+  // applyDecisions 的 @param config。
+  // #512：runId 也必须给——这是 sleep 唯一的真实铸造路径，漏了它，铸造出来的
+  // pattern 就只能追到「sleep 这条管道」，追不到「哪一轮 sleep」（正是 #512 要补的口子）。
+  const applyService = wrapScopedService(service, bucket);
+  const { applied, merged, failures, conflicts } = applyDecisions(
+    decisions, applyService, logger, snapshot, { ...config, mintSource: "sleep", runId }
+  );
+  return {
+    // A pattern that hit an existing same-title row is refreshed in place, not
+    // minted. Counting it as `ok` with `applied: 0` claims a mint that did not
+    // happen; report the refresh separately (#619 audit round 6).
+    status: applied > 0 ? "ok" : (merged > 0 ? "refreshed" : "noop"),
+    scanned: memories.length,
+    applied,
+    merged,
+    failures,
+    conflicts
+  };
+}
+
 /**
  * Phase 3 — pattern discovery. The LLM scans the most recent memories and
  * mints type=pattern entries (create actions) with evidence references.
@@ -1171,88 +1293,73 @@ async function phasePatterns(ctx, service, config, logger, runId, signal = null)
     excludeImported: true
   };
   const gather = (query) => withoutPaused(service, service.list(query));
-  let pool = gather(poolQuery);
-  // #515：暂停闸门要读 scope_state 并按「这一维有标注」匹配，下推进 SQL 就等于让判定
-  // 长出第二份实现（issue 里写过为什么否掉，`*` 那一行是关键的不可下推处）。所以这里
-  // 不动判定、只放宽取数：**只有窗口过滤后不够本次要扫的名额**才不带窗口重取一次。
-  // 常态仍只付一次有界查询；多付的那一次恰好就是原本会静默跳过的那一次——
-  // 症状从「库里没东西可扫」变成「扫了」，这才是这条闸门该有的行为。
-  if (pool.length < limit) pool = gather({ ...poolQuery, limit: null });
-  const memories = pool
-    .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
-    .slice(0, limit);
-  if (memories.length === 0) return { status: "skipped", reason: "no memories to scan" };
-  if (signal?.aborted) return { status: "aborted", reason: "user activity" };
-  const listText = memories
-    .map((m) => `id=${m.id} | type=${m.type} | importance=${m.importance} | updated=${m.updated_at} | title=${m.title} | content=${m.content}`)
-    .join("\n");
   const maxPatterns = config.sleepMaxPatternPerRun ?? 3;
+  if (!hasHardWallIsolation(config)) {
+    let pool = gather(poolQuery);
+    // #515：暂停闸门要读 scope_state 并按「这一维有标注」匹配，下推进 SQL 就等于让判定
+    // 长出第二份实现（issue 里写过为什么否掉，`*` 那一行是关键的不可下推处）。所以这里
+    // 不动判定、只放宽取数：**只有窗口过滤后不够本次要扫的名额**才不带窗口重取一次。
+    // 常态仍只付一次有界查询；多付的那一次恰好就是原本会静默跳过的那一次——
+    // 症状从「库里没东西可扫」变成「扫了」，这才是这条闸门该有的行为。
+    if (pool.length < limit) pool = gather({ ...poolQuery, limit: null });
+    const memories = pool
+      .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+      .slice(0, limit);
+    if (memories.length === 0) return { status: "skipped", reason: "no memories to scan" };
+    if (signal?.aborted) return { status: "aborted", reason: "user activity" };
+    const sleepEffort = await resolveDreamEffort(ctx, route, config.sleepReasoningEffort, logger);
+    return runPatternBucket({ ctx, service, config, logger, runId, signal, route, language, sleepEffort, maxPatterns, memories, bucket: null });
+  }
+
+  // qq-chat 硬墙分桶模式：按工作区分桶独立扫描与提炼，新铸造/刷新的 pattern 强制
+  // 落该桶 explicit 作用域，绝不跨区混扫、绝不落 workspace_scope = NULL。
+  const pool = gather({ ...poolQuery, limit: null });
+  if (pool.length === 0) return { status: "skipped", reason: "no memories to scan" };
+  if (signal?.aborted) return { status: "aborted", reason: "user activity" };
+  const buckets = partitionHardWallBuckets(pool, config.scopeHardWallWorkspaces);
+  if (buckets.length === 0) return { status: "skipped", reason: "no memories to scan" };
   const sleepEffort = await resolveDreamEffort(ctx, route, config.sleepReasoningEffort, logger);
-  let patternStreamFailure = "";
-  const runPattern = (withEffort, tokens) => {
-    patternStreamFailure = "";
-    return auditedSleepLlm(ctx, service, config, logger, {
-      triggerSource: "sleep",
-      operationType: "sleep_pattern",
-      modelId: `${route.provider}:${route.model}`,
-      // 本轮扫描的记忆 id：与 dream 的 relatedMemoryIds 同义，供面板解析沉淀条数。
-      relatedMemoryIds: memories.map((m) => m.id),
-      streamError: () => patternStreamFailure,
-      // 纯判据，同 conflict 阶段：不把解析结果存进闭包供控制流使用。
-      auditError: (text) => (parseJsonArray(text) ? null : "no json array in llm output"),
-      // 纯判据，与 auditError 同一条约定：重解析一次、不读闭包（审计关掉时那些闭包
-      // 根本不会被赋值，读它会让「审计说了什么」依赖调用方走到了哪一行）。
-      metadataFrom: (text) => (parseJsonArray(text) ? null : parseFailureMeta(text))
-    }, (reportUsage) => streamText(ctx, {
-    provider: route.provider,
-    model: route.model,
-    purpose: "sleep-pattern",
-    maxTokens: tokens,
-    ...(withEffort && sleepEffort ? { reasoningEffort: sleepEffort } : {}),
-    messages: [
-      { role: "system", content: [{ type: "text", text: STR.prompts.pattern[language].replace("N", String(maxPatterns)) }], source: { kind: "plugin:dsh-mneme", plugin: "dsh-mneme" } },
-      { role: "user", content: [{ type: "text", text: fenceListBody(language, listText) }], source: { kind: "plugin:dsh-mneme", plugin: "dsh-mneme" } }
-    ]
-  }, reportUsage, (reason) => { patternStreamFailure = describeStreamFailure(reason); }));
-  };
-  const text = await withMaxTokensFallback(ctx, config.sleepMaxTokens ?? 2048, (tokens) => withEffortFallback(ctx, sleepEffort, () => runPattern(true, tokens), () => runPattern(false, tokens), () => patternStreamFailure), () => patternStreamFailure);
-  if (text === undefined) {
-    if (patternStreamFailure) ctx.logger?.warn?.(`dsh-mneme sleep: pattern stream aborted or errored (${patternStreamFailure})`);
-    return { status: "failed", error: "llm failed", failure: patternStreamFailure || undefined };
-  }
-  const decisions = parseJsonArray(text);
-  if (!decisions || decisions.length === 0) return { status: "skipped", reason: "no patterns found" };
-  // Evidence ids are provenance refs; an LLM-fabricated id would mint a dead
-  // ev:tag pointing nowhere. Intersect evidence with the scanned set so only
-  // real memory references survive.
-  const scannedIds = new Set(memories.map((m) => m.id));
-  for (const d of decisions) {
-    if (d?.action === "create" && Array.isArray(d.evidence)) {
-      d.evidence = d.evidence.filter((id) => typeof id === "string" && scannedIds.has(id));
+  const bucketResults = [];
+  for (const bucket of buckets) {
+    if (signal?.aborted) {
+      bucketResults.push({ workspaceScope: bucket.workspaceScope, explicit: bucket.explicit, status: "aborted", reason: "user activity" });
+      break;
     }
+    const memories = [...bucket.memories]
+      .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+      .slice(0, limit);
+    const res = await runPatternBucket({ ctx, service, config, logger, runId, signal, route, language, sleepEffort, maxPatterns, memories, bucket });
+    bucketResults.push({ workspaceScope: bucket.workspaceScope, explicit: bucket.explicit, ...res });
   }
-  const snapshot = new Map();
-  const { ok, errors } = validateDecisions(decisions, snapshot, {
-    maxCreatePerRun: maxPatterns
-  });
-  if (!ok) return { status: "failed", error: `invalid decisions: ${errors.join("; ")}` };
-  // 本相位的 create 落 source=sleep。来源从管道给而非从决策对象取——见
-  // applyDecisions 的 @param config。
-  // #512：runId 也必须给——这是 sleep 唯一的真实铸造路径，漏了它，铸造出来的
-  // pattern 就只能追到「sleep 这条管道」，追不到「哪一轮 sleep」（正是 #512 要补的口子）。
-  const { applied, merged, failures, conflicts } = applyDecisions(
-    decisions, service, logger, snapshot, { ...config, mintSource: "sleep", runId }
-  );
+  const scanned = bucketResults.reduce((s, r) => s + (r.scanned ?? 0), 0);
+  const applied = bucketResults.reduce((s, r) => s + (r.applied ?? 0), 0);
+  const merged = bucketResults.reduce((s, r) => s + (r.merged ?? 0), 0);
+  const failures = bucketResults.flatMap((r) => r.failures ?? []);
+  const conflicts = bucketResults.flatMap((r) => r.conflicts ?? []);
+  const anyFailed = bucketResults.some((r) => r.status === "failed");
+  const anyAborted = bucketResults.some((r) => r.status === "aborted");
+  const allSkipped = bucketResults.every((r) => r.status === "skipped");
+  const firstFailed = bucketResults.find((r) => r.status === "failed");
+  let status;
+  if (anyFailed && (applied > 0 || merged > 0)) status = "degraded";
+  else if (anyFailed) status = "failed";
+  else if (applied > 0) status = "ok";
+  else if (merged > 0) status = "refreshed";
+  else if (anyAborted) status = "aborted";
+  else if (allSkipped) status = "skipped";
+  else status = "noop";
   return {
-    // A pattern that hit an existing same-title row is refreshed in place, not
-    // minted. Counting it as `ok` with `applied: 0` claims a mint that did not
-    // happen; report the refresh separately (#619 audit round 6).
-    status: applied > 0 ? "ok" : (merged > 0 ? "refreshed" : "noop"),
-    scanned: memories.length,
+    status,
+    ...(firstFailed?.error ? { error: firstFailed.error } : {}),
+    ...(firstFailed?.failure ? { failure: firstFailed.failure } : {}),
+    ...(status === "skipped" ? { reason: bucketResults[0]?.reason ?? "no patterns found" } : {}),
+    ...(status === "aborted" ? { reason: "user activity" } : {}),
+    scanned,
     applied,
     merged,
     failures,
-    conflicts
+    conflicts,
+    buckets: bucketResults
   };
 }
 
@@ -1275,24 +1382,9 @@ async function phasePatterns(ctx, service, config, logger, runId, signal = null)
  * Off by default (sleepAffectiveEnabled) and a child of sleepModeEnabled: no
  * route, no entities, or the flag off all mean "skip", never "run anyway".
  */
-async function phaseAffective(ctx, service, config, logger, runId, signal = null) {
-  if (config.sleepAffectiveEnabled !== true) return { status: "skipped", reason: "disabled" };
-  const route = resolveSleepRoute(ctx, config, logger);
-  if (!route) return { status: "skipped", reason: "no llm route" };
-  const entities = service.listEntities({ limit: 1000 }) ?? [];
-  if (entities.length < 2) return { status: "skipped", reason: "too few entities" };
-  const limit = config.sleepPatternMinMemories ?? 100;
-  const poolQuery = {
-    limit: Math.max(200, limit),
-    includeForgotten: false,
-    excludeTypes: ["document", "summary", "pattern"],
-    excludeImported: true
-  };
-  const gather = (query) => withoutPaused(service, service.list(query));
-  let pool = gather(poolQuery);
-  if (pool.length < limit) pool = gather({ ...poolQuery, limit: null });
-  const memories = [...pool].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, limit);
+async function runAffectiveBucket({ ctx, service, config, logger, runId, signal, route, entities, memories, bucket, hardWallNorms }) {
   if (memories.length === 0) return { status: "skipped", reason: "no memories" };
+  if (entities.length < 2) return { status: "skipped", reason: "too few entities" };
   const scannedIds = new Set(memories.map((m) => m.id));
   // #784：同名实体在库里可能裂成多行（#688 未收口时的常态：7812 个实体里 494 组
   // 同名）。原来这里按名字建一张 Map，后者覆盖前者，配上 listEntities 的
@@ -1496,6 +1588,7 @@ async function phaseAffective(ctx, service, config, logger, runId, signal = null
         if (r.relation_type !== "affective_context") continue;
         if (!targetIds.has(r.to_entity)) continue;
         if (seenEdgeIds.has(r.id)) continue;
+        if (!edgeBelongsToBucket(r, bucket, service, hardWallNorms)) continue;
         seenEdgeIds.add(r.id);
         priorEdges.push(r);
       }
@@ -1541,7 +1634,8 @@ async function phaseAffective(ctx, service, config, logger, runId, signal = null
         // #723：合并要求两边 emotion 字面相同，归一查找必然同组——重算只是把
         // 字段补齐到旧边（存量边没有 normalize_key/valence）。
         normalize_key: normalizeKey,
-        valence
+        valence,
+        ...(bucket?.explicit ? { workspaceScope: bucket.workspaceScope } : {})
       };
       if (record.downgradedFrom && !mergedMetadata.downgradedFrom) {
         mergedMetadata.downgradedFrom = record.downgradedFrom;
@@ -1582,6 +1676,7 @@ async function phaseAffective(ctx, service, config, logger, runId, signal = null
           // #723：词表归一键与向性。词表外的词 normalize_key=原词、valence=null。
           normalize_key: normalizeKey,
           valence,
+          ...(bucket?.explicit ? { workspaceScope: bucket.workspaceScope } : {}),
           ...(record.downgradedFrom ? { downgradedFrom: record.downgradedFrom } : {}),
           model: `${route.provider}:${route.model}`,
           runId
@@ -1619,7 +1714,8 @@ async function phaseAffective(ctx, service, config, logger, runId, signal = null
     const validated = validateDecisions(decisions, snapshot, { maxCreatePerRun: maxTraits, allowedActions: ["create"] });
     ok = validated.ok;
     if (ok) {
-      const result = applyDecisions(decisions, service, logger, snapshot, { ...config, mintSource: "sleep", runId });
+      const applyService = wrapScopedService(service, bucket);
+      const result = applyDecisions(decisions, applyService, logger, snapshot, { ...config, mintSource: "sleep", runId });
       applied = result.applied;
       failures = result.failures;
       conflicts = result.conflicts;
@@ -1650,6 +1746,7 @@ async function phaseAffective(ctx, service, config, logger, runId, signal = null
             if (edge.relation_type !== "affective_context") continue;
             if (!traitTargetIds.has(edge.to_entity)) continue;
             if (traitSeen.has(edge.id)) continue;
+            if (!edgeBelongsToBucket(edge, bucket, service, hardWallNorms)) continue;
             traitSeen.add(edge.id);
             traitEdges.push(edge);
           }
@@ -1732,6 +1829,115 @@ async function phaseAffective(ctx, service, config, logger, runId, signal = null
     downgraded: downgradedCount,
     ambiguous,
     dropped
+  };
+}
+
+async function phaseAffective(ctx, service, config, logger, runId, signal = null) {
+  if (config.sleepAffectiveEnabled !== true) return { status: "skipped", reason: "disabled" };
+  const route = resolveSleepRoute(ctx, config, logger);
+  if (!route) return { status: "skipped", reason: "no llm route" };
+  const entities = service.listEntities({ limit: 1000 }) ?? [];
+  if (entities.length < 2) return { status: "skipped", reason: "too few entities" };
+  const limit = config.sleepPatternMinMemories ?? 100;
+  const poolQuery = {
+    limit: Math.max(200, limit),
+    includeForgotten: false,
+    excludeTypes: ["document", "summary", "pattern"],
+    excludeImported: true
+  };
+  const gather = (query) => withoutPaused(service, service.list(query));
+  if (!hasHardWallIsolation(config)) {
+    let pool = gather(poolQuery);
+    if (pool.length < limit) pool = gather({ ...poolQuery, limit: null });
+    const memories = [...pool].sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, limit);
+    if (memories.length === 0) return { status: "skipped", reason: "no memories" };
+    return runAffectiveBucket({ ctx, service, config, logger, runId, signal, route, entities, memories, bucket: null, hardWallNorms: null });
+  }
+
+  // qq-chat 硬墙分桶模式：情感归因与特质提炼按硬墙工作区分桶独立运行，
+  // 实体名单与历史边均按桶隔离，新铸造的 type=pattern 情感特质强制写入 explicit 作用域。
+  const pool = gather({ ...poolQuery, limit: null });
+  if (pool.length === 0) return { status: "skipped", reason: "no memories" };
+  const buckets = partitionHardWallBuckets(pool, config.scopeHardWallWorkspaces);
+  if (buckets.length === 0) return { status: "skipped", reason: "no memories" };
+  const hardWallNorms = new Set(
+    (config.scopeHardWallWorkspaces ?? []).map((ws) => workspaceLabelKey(ws)).filter(Boolean)
+  );
+  const bucketResults = [];
+  for (const bucket of buckets) {
+    if (signal?.aborted) {
+      bucketResults.push({ workspaceScope: bucket.workspaceScope, explicit: bucket.explicit, status: "aborted", reason: "user activity" });
+      break;
+    }
+    const memories = [...bucket.memories]
+      .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
+      .slice(0, limit);
+    const bucketEntities = filterEntitiesForBucket(entities, memories, service);
+    if (bucketEntities.length < 2) {
+      bucketResults.push({
+        workspaceScope: bucket.workspaceScope,
+        explicit: bucket.explicit,
+        status: "skipped",
+        reason: "too few entities",
+        scanned: memories.length
+      });
+      continue;
+    }
+    const res = await runAffectiveBucket({
+      ctx, service, config, logger, runId, signal, route,
+      entities: bucketEntities,
+      memories,
+      bucket,
+      hardWallNorms
+    });
+    bucketResults.push({ workspaceScope: bucket.workspaceScope, explicit: bucket.explicit, ...res });
+  }
+  const scanned = bucketResults.reduce((s, r) => s + (r.scanned ?? 0), 0);
+  const relations = bucketResults.reduce((s, r) => s + (r.relations ?? 0), 0);
+  const merged = bucketResults.reduce((s, r) => s + (r.merged ?? 0), 0);
+  const edgeWrites = bucketResults.reduce((s, r) => s + (r.edgeWrites ?? 0), 0);
+  const mergedList = bucketResults.flatMap((r) => r.mergedList ?? []);
+  const applied = bucketResults.reduce((s, r) => s + (r.applied ?? 0), 0);
+  const refreshedTraits = bucketResults.reduce((s, r) => s + (r.refreshedTraits ?? 0), 0);
+  const failures = bucketResults.flatMap((r) => r.failures ?? []);
+  const conflicts = bucketResults.flatMap((r) => r.conflicts ?? []);
+  const traits = bucketResults.reduce((s, r) => s + (r.traits ?? 0), 0);
+  const downgraded = bucketResults.reduce((s, r) => s + (r.downgraded ?? 0), 0);
+  const ambiguous = bucketResults.flatMap((r) => r.ambiguous ?? []);
+  const dropped = bucketResults.flatMap((r) => r.dropped ?? []);
+  const anyFailed = bucketResults.some((r) => r.status === "failed");
+  const anyAborted = bucketResults.some((r) => r.status === "aborted");
+  const allSkipped = bucketResults.every((r) => r.status === "skipped");
+  const firstFailed = bucketResults.find((r) => r.status === "failed");
+  const anyWork = relations + merged + applied + refreshedTraits > 0;
+  let status;
+  if (anyAborted && !anyWork) status = "aborted";
+  else if (anyFailed && anyWork) status = "degraded";
+  else if (anyFailed) status = "failed";
+  else if (relations + merged + applied > 0) status = "ok";
+  else if (refreshedTraits > 0) status = "refreshed";
+  else if (allSkipped) status = "skipped";
+  else status = "noop";
+  return {
+    status,
+    ...(firstFailed?.error ? { error: firstFailed.error } : {}),
+    ...(firstFailed?.failure ? { failure: firstFailed.failure } : {}),
+    ...(status === "skipped" ? { reason: bucketResults[0]?.reason ?? "no attributions found" } : {}),
+    ...(status === "aborted" ? { reason: "user activity" } : {}),
+    scanned,
+    relations,
+    merged,
+    edgeWrites,
+    mergedList,
+    applied,
+    refreshedTraits,
+    failures,
+    conflicts,
+    traits,
+    downgraded,
+    ambiguous,
+    dropped,
+    buckets: bucketResults
   };
 }
 
