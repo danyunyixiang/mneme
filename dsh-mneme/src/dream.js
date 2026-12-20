@@ -3,7 +3,7 @@ import { clusterMemories, findPotentialConflicts, cosineSimilarity } from "./dre
 import { triagePair } from "./dream/triage.js";
 import { resolveConflictMode, warnConflictModeDegraded } from "./conflict-mode.js";
 import { clusterByTag, intersectEvidence } from "./dream/narratives.js";
-import { scopeKeyOf } from "./scope.js";
+import { scopeKeyOf, workspaceLabelKey } from "./scope.js";
 // Issue #239（第 4 项）镜像到巩固：错峰时段解析与「最近的高峰结束时刻」从独立的
 // 零依赖模块 peak-hours.js 取（该模块从 summarize.js 抽出，PR #320 review）——
 // 不另写一份解析器，两份实现漂移会让「同一个时段串在两处行为不同」，那比没有
@@ -674,14 +674,96 @@ export async function reEmbedMemory(semantic, memory, logger) {
 }
 
 /**
+ * qq-chat P3: hard-wall isolation mode for autoDream.
+ * Active only when strictScope === true and scopeHardWallWorkspaces contains at
+ * least one non-empty workspace label. When false, runDream keeps 100% of
+ * upstream behavior unchanged.
+ */
+export function hasHardWallIsolation(config) {
+  return config?.strictScope === true
+    && Array.isArray(config?.scopeHardWallWorkspaces)
+    && config.scopeHardWallWorkspaces.some((ws) => scopeKeyOf(ws) !== null);
+}
+
+function buildHardWallEntries(list) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const trimmed = scopeKeyOf(raw);
+    if (trimmed === null) continue;
+    const norm = workspaceLabelKey(trimmed);
+    if (norm === null || seen.has(norm)) continue;
+    seen.add(norm);
+    const noTrail = trimmed.replace(/[\\/]+$/, "");
+    const canonical = noTrail && !/^[a-zA-Z]:$/.test(noTrail) ? noTrail : trimmed;
+    out.push({ canonical, norm });
+  }
+  return out;
+}
+
+function resolveHardWallBucket(memory, hardWallEntries) {
+  const rawWs = scopeKeyOf(memory?.workspace_scope);
+  if (rawWs === null) {
+    return { key: "__global__", workspaceScope: null, explicit: false };
+  }
+  const normTarget = workspaceLabelKey(rawWs);
+  for (const entry of hardWallEntries) {
+    if (entry.norm === normTarget) {
+      return { key: `ws:${normTarget}`, workspaceScope: entry.canonical, explicit: true };
+    }
+  }
+  if (memory?.workspace_scope_source === "explicit") {
+    return { key: `ws:${normTarget}`, workspaceScope: rawWs, explicit: true };
+  }
+  return { key: "__global__", workspaceScope: null, explicit: false };
+}
+
+/**
+ * Partition eligible active memories into isolated hard-wall buckets so neither
+ * consolidation nor overview/narrative generation can mix memories across
+ * hard-wall workspaces.
+ */
+export function partitionHardWallBuckets(memories, hardWallWorkspaces) {
+  const hardWallEntries = buildHardWallEntries(hardWallWorkspaces);
+  const byKey = new Map();
+  for (const m of memories ?? []) {
+    const info = resolveHardWallBucket(m, hardWallEntries);
+    let bucket = byKey.get(info.key);
+    if (!bucket) {
+      bucket = { ...info, memories: [] };
+      byKey.set(info.key, bucket);
+    }
+    bucket.memories.push(m);
+  }
+  const ordered = [];
+  for (const entry of hardWallEntries) {
+    const key = `ws:${entry.norm}`;
+    if (byKey.has(key)) {
+      ordered.push(byKey.get(key));
+      byKey.delete(key);
+    }
+  }
+  const extraKeys = [...byKey.keys()].filter((k) => k !== "__global__").sort();
+  for (const k of extraKeys) {
+    ordered.push(byKey.get(k));
+    byKey.delete(k);
+  }
+  if (byKey.has("__global__")) ordered.push(byKey.get("__global__"));
+  return ordered;
+}
+
+/**
  * 叙述条阶段（#164 对齐，opt-in dreamNarrativeEnabled）：共享 tag 主题聚类 →
  * 单次 LLM 调用按簇合成叙述 → 证据求交（防捏造，dream/narratives.js 纯函数）
  * → saveWithDedupe(source="narrative", _overwrite) 落库。按需检索不常驻注入。
  * 任何失败降级为 0 条，绝不反噬 dream 主流程。
  */
-async function generateNarratives({ ctx, service, config, route, language, effort, semantic, logger }) {
+async function generateNarratives({ ctx, service, config, route, language, effort, semantic, logger, bucket = null, hardWallEntries = null }) {
   const inputs = withoutPaused(service, service.all().filter((m) => !isImportedRow(m) && !m.archived && !m.forgotten && m.type !== "summary" && m.type !== "document"));
-  const clusters = clusterByTag(inputs, { minCluster: config.dreamNarrativeMinCluster ?? 3 });
+  const scopedInputs = bucket
+    ? inputs.filter((m) => resolveHardWallBucket(m, hardWallEntries ?? []).key === bucket.key)
+    : inputs;
+  const clusters = clusterByTag(scopedInputs, { minCluster: config.dreamNarrativeMinCluster ?? 3 });
   if (!clusters.length) return 0;
 
   const listing = clusters
@@ -730,6 +812,9 @@ async function generateNarratives({ ctx, service, config, route, language, effor
       tags: [cluster.tag],
       source: "narrative",
       evidence: evidenceIds.map((id) => ({ memory_id: id, op: "support", at: now })),
+      ...(bucket?.explicit
+        ? { workspace_scope: bucket.workspaceScope, workspace_scope_source: "explicit" }
+        : {}),
       _overwrite: true
     });
     if (!memory) continue;
@@ -1222,10 +1307,10 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     if (inFlight) await inFlight.catch(() => {});
   }
 
-  async function runDream(ctx, service, config) {
+  async function runDreamPool(ctx, service, config, { poolMemories, bucket = null, hardWallEntries = null }) {
     const language = langOf(config);
     const logger = ctx.logger;
-    let memories = withoutPaused(service, service.all().filter((m) => !isImportedRow(m) && !m.archived && m.type !== "summary" && m.type !== "document"));
+    let memories = poolMemories;
     if (memories.length === 0) return { ok: true, applied: 0, skipped: true, summary: false };
     // Issue #89：开跑时刻既喂给审计行（created_at），也是调度器闸门的时间基准。
     const dreamStartedAt = Date.now();
@@ -1859,9 +1944,18 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     // excluded from this list (they are parked, not applied).
     // mint 来源：主链路的 create 落 source=dream。来源从管道给而非从决策对象取——
     // 见 applyDecisions 的 @param config。
+    const applyService = bucket?.explicit
+      ? Object.assign(Object.create(service), {
+          saveWithDedupe: (mem) => service.saveWithDedupe({
+            workspace_scope: bucket.workspaceScope,
+            workspace_scope_source: "explicit",
+            ...mem
+          })
+        })
+      : service;
     const { applied, conflicts, failures, committed } = applyDecisions(
       // runId 让 differentiate 的账本行能追到是哪一轮 dream 判的（issue #533）。
-      applyList, service, logger, snapshot, { ...config, mintSource: "dream", runId }
+      applyList, applyService, logger, snapshot, { ...config, mintSource: "dream", runId }
     );
     // Per-record receipt chain: one row per actually-committed merge/conflict/
     // update verdict, stamped with the decision-basis digest + idempotency
@@ -1960,9 +2054,12 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     // 一旦进了总览，注入侧按作用域过滤就再也拦不住它：内容已经洗成了全局行。
     // 别的入口漏了只是「那一条漏过去」，这里漏了是「洗一遍之后一直漏」。
     const summaryAll = withoutPaused(service, service.all().filter((m) => !isImportedRow(m) && !m.archived && m.type !== "summary" && m.type !== "document"));
+    const scopedSummaryAll = bucket
+      ? summaryAll.filter((m) => resolveHardWallBucket(m, hardWallEntries ?? []).key === bucket.key)
+      : summaryAll;
     const summaryMaxInputs = Number.isInteger(config.dreamSummaryMaxInputs) ? config.dreamSummaryMaxInputs : 0;
-    const summaryInputs = summaryMaxInputs > 0 && summaryAll.length > summaryMaxInputs
-      ? [...summaryAll]
+    const summaryInputs = summaryMaxInputs > 0 && scopedSummaryAll.length > summaryMaxInputs
+      ? [...scopedSummaryAll]
         .sort((a, b) => {
           const ta = String(a.updated_at ?? "");
           const tb = String(b.updated_at ?? "");
@@ -1971,19 +2068,21 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
           return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
         })
         .slice(0, summaryMaxInputs)
-      : summaryAll;
+      : scopedSummaryAll;
 
     const summaryScope = STR.summaryScope[language](
       summaryInputs.length,
       runId.slice(0, 8),
       new Date().toISOString().slice(0, 10)
     );
-    try {
-      // Bug8: the summary call is audited too (operation dream_summarize).
-      summaryText = await withMaxTokensFallback(ctx, config.dreamMaxTokens ?? 2048, (tokens) => withEffortFallback(ctx, effort, () => runSummary(true, tokens), () => runSummary(false, tokens), () => summaryStreamFailure), () => summaryStreamFailure);
-    } catch (error) {
-      logger?.warn?.(`dsh-mneme dream: summary llm call failed: ${String(error)}`);
-      return finish({ ok: false, error: "llm failed", applied, decisions: auditDecisions, outcome, frozen: frozenCount, summary: false, failure: summaryStreamFailure || String(error?.message ?? error) });
+    if (!bucket || summaryInputs.length > 0) {
+      try {
+        // Bug8: the summary call is audited too (operation dream_summarize).
+        summaryText = await withMaxTokensFallback(ctx, config.dreamMaxTokens ?? 2048, (tokens) => withEffortFallback(ctx, effort, () => runSummary(true, tokens), () => runSummary(false, tokens), () => summaryStreamFailure), () => summaryStreamFailure);
+      } catch (error) {
+        logger?.warn?.(`dsh-mneme dream: summary llm call failed: ${String(error)}`);
+        return finish({ ok: false, error: "llm failed", applied, decisions: auditDecisions, outcome, frozen: frozenCount, summary: false, failure: summaryStreamFailure || String(error?.message ?? error) });
+      }
     }
     let summaryStored = false;
     // #793 复审（CodeRabbit）①：总览流走 terminal error（流正常结束但带 failure）
@@ -2004,7 +2103,17 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
       // #663: the dream overview passes the same admission gate as any other write.
       // It has no session, so only the level-1 judgment applies. A denial must not be
       // reported as a stored summary — the run outcome and the resident bar read this.
-      const summaryOutcome = service.saveWithDedupe({ type: "summary", title: STR.summaryTitle[language], content: `${summaryText.trim()}${summaryScope}`, importance: 5, source: "dream", _overwrite: true });
+      const summaryOutcome = service.saveWithDedupe({
+        type: "summary",
+        title: STR.summaryTitle[language],
+        content: `${summaryText.trim()}${summaryScope}`,
+        importance: 5,
+        source: "dream",
+        ...(bucket?.explicit
+          ? { workspace_scope: bucket.workspaceScope, workspace_scope_source: "explicit" }
+          : {}),
+        _overwrite: true
+      });
       if (summaryOutcome?.action === "denied") {
         logger?.warn?.(`dsh-mneme dream: summary write denied by admission (${summaryOutcome.reason ?? "unknown"})`);
       } else {
@@ -2015,7 +2124,7 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
         try {
           // source="dream" 限定：叙述条（source=narrative）同为 summary 类型，
           // 不加限定时 find 可能截胡，把总览的 re-embed 花在叙述条上。
-          const summary = service.all().find((m) => m.type === "summary" && m.source === "dream");
+          const summary = summaryOutcome?.memory ?? service.all().find((m) => m.type === "summary" && m.source === "dream" && (!bucket || scopeKeyOf(m.workspace_scope) === scopeKeyOf(bucket.workspaceScope)));
           if (summary) await reEmbedMemory(semantic, summary, logger);
         } catch { /* best-effort */ }
       }
@@ -2026,7 +2135,10 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     let narrativesStored = 0;
     if (config.dreamNarrativeEnabled === true) {
       try {
-        narrativesStored = await generateNarratives({ ctx, service, config, route, language, effort, semantic, logger });
+        narrativesStored = await generateNarratives({
+          ctx, service, config, route, language, effort, semantic, logger,
+          bucket, hardWallEntries
+        });
       } catch (error) {
         logger?.warn?.(`dsh-mneme dream: narrative phase failed: ${String(error)}`);
       }
@@ -2078,6 +2190,93 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
       // ok 轮留 NULL，避免「空数组」与「无此字段」两种假明细占据审计行。
       skipped: skippedInvalid ? skipped : undefined
     });
+  }
+
+  async function runDream(ctx, service, config) {
+    let memories = withoutPaused(service, service.all().filter((m) => !isImportedRow(m) && !m.archived && m.type !== "summary" && m.type !== "document"));
+    if (memories.length === 0) return { ok: true, applied: 0, skipped: true, summary: false };
+    if (!hasHardWallIsolation(config)) {
+      return runDreamPool(ctx, service, config, { poolMemories: memories, bucket: null, hardWallEntries: null });
+    }
+    const hardWallEntries = buildHardWallEntries(config.scopeHardWallWorkspaces);
+    const buckets = partitionHardWallBuckets(memories, config.scopeHardWallWorkspaces);
+    if (buckets.length === 0) return { ok: true, applied: 0, skipped: true, summary: false };
+    // Fast-fail once if no route exists rather than writing N duplicate failure rows.
+    const routeCheck = resolveRoute(ctx, config, ctx.logger);
+    if (!routeCheck) {
+      return runDreamPool(ctx, service, config, { poolMemories: buckets[0].memories, bucket: buckets[0], hardWallEntries });
+    }
+    const bucketResults = [];
+    for (const bucket of buckets) {
+      const res = await runDreamPool(ctx, service, config, {
+        poolMemories: bucket.memories,
+        bucket,
+        hardWallEntries
+      });
+      bucketResults.push({
+        workspaceScope: bucket.workspaceScope,
+        explicit: bucket.explicit,
+        ...res
+      });
+    }
+    if (bucketResults.length === 1) {
+      return { ...bucketResults[0], buckets: bucketResults };
+    }
+    const applied = bucketResults.reduce((sum, r) => sum + (r.applied ?? 0), 0);
+    const frozen = bucketResults.reduce((sum, r) => sum + (r.frozen ?? 0), 0);
+    const narratives = bucketResults.reduce((sum, r) => sum + (r.narratives ?? 0), 0);
+    const conflicts = bucketResults.flatMap((r) => r.conflicts ?? []);
+    const failures = bucketResults.flatMap((r) => r.failures ?? []);
+    const summary = bucketResults.some((r) => r.summary === true);
+    const anyReconcile = bucketResults.some((r) => r.status === "reconcile");
+    const anyFailed = bucketResults.some((r) => r.status === "failed" || (!r.ok && r.status !== "noop"));
+    const anyOk = bucketResults.some((r) => r.ok === true);
+    const allNoop = bucketResults.every((r) => r.status === "noop");
+    let status;
+    let okResult;
+    if (anyReconcile) {
+      status = "reconcile";
+      okResult = false;
+    } else if (anyFailed) {
+      status = anyOk ? "degraded" : "failed";
+      okResult = false;
+    } else if (allNoop) {
+      status = "noop";
+      okResult = false;
+    } else if (bucketResults.every((r) => r.status === "ok")) {
+      status = "ok";
+      okResult = true;
+    } else {
+      status = "degraded";
+      okResult = true;
+    }
+    const firstErr = bucketResults.find((r) => r.error);
+    const last = bucketResults[bucketResults.length - 1];
+    let baselineSnapshot;
+    if (okResult) {
+      try {
+        baselineSnapshot = activeStoreSize(service);
+      } catch {
+        baselineSnapshot = undefined;
+      }
+    }
+    return {
+      ok: okResult,
+      status,
+      ...(firstErr?.error ? { error: firstErr.error } : {}),
+      ...(firstErr?.failure ? { failure: firstErr.failure } : {}),
+      applied,
+      conflicts,
+      failures,
+      frozen,
+      summary,
+      narratives,
+      buckets: bucketResults,
+      runId: last?.runId,
+      receipt: last?.receipt,
+      snapshotHash: last?.snapshotHash,
+      baseline: baselineSnapshot
+    };
   }
 
   return { maybeSchedule, runDream, dispose };
